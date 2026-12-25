@@ -133,5 +133,4 @@ Per-game detail in [`docs/agent/games/`](./docs/agent/games/).
 ## Deployment
 
 - Deployed to **Render** at `https://cardio-5uu3.onrender.com`.
-- GitHub Actions workflow (`.github/workflows/keep_alive.yml`) pings `/ping` every 14 min to prevent Render cold starts.
 - Production: `npm run start` (builds then runs server). Server serves the `dist/` SPA and handles WS upgrades at `/ws`.

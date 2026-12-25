@@ -1,4 +1,5 @@
 import express from "express";
+import helmet from "helmet";
 import { WebSocketServer, WebSocket } from "ws";
 import http from "http";
 import crypto from "crypto";
@@ -35,6 +36,23 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+
+// ─── Security Headers ────────────────────────────────────
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+        fontSrc: ["'self'", "https://fonts.gstatic.com"],
+        connectSrc: ["'self'", "ws:", "wss:"],
+        imgSrc: ["'self'", "data:"],
+      },
+    },
+  }),
+);
+
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
 
@@ -64,6 +82,12 @@ const RATE_LIMIT_WINDOW_MS = 1_000;
 const MAX_MESSAGES_PER_WINDOW = 20;
 const MAX_WS_MESSAGE_BYTES = 64 * 1024;
 const MAX_MOVE_LOG_ENTRIES = 50;
+const SESSION_CREATE_WINDOW_MS = 60_000; // 1 minute window for session creation rate limiting
+const MAX_SESSIONS_PER_IP = 5; // Max sessions one IP can create per window
+const IS_PRODUCTION = process.env.NODE_ENV === "production";
+
+// ─── Per-IP Session Creation Tracking ────────────────────
+const ipSessionCreationMap = new Map<string, { count: number; windowStart: number }>();
 
 const MAX_PLAYERS: Record<string, number> = {
   LITERATURE: 8,
@@ -137,6 +161,35 @@ console.log(`Loaded ${activeSessions.length} active sessions from DB.`);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Validate that a player ID contains only safe characters */
+function isValidPlayerId(id: string): boolean {
+  return /^[a-zA-Z0-9_-]{1,64}$/.test(id);
+}
+
+/** Strip control characters from player names */
+function sanitizePlayerName(name: string): string {
+  // Remove control characters (U+0000–U+001F, U+007F–U+009F) and zero-width chars
+  return name.replace(/[\x00-\x1F\x7F-\x9F\u200B-\u200F\u2028-\u202F\uFEFF]/g, "").trim();
+}
+
+/** Get the IP address from a WebSocket's underlying request */
+function getClientIp(ws: WebSocket): string {
+  const req = (ws as any)._socket?.remoteAddress || "unknown";
+  return req;
+}
+
+/** Check if session creation rate limit is exceeded for an IP */
+function isSessionCreationRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = ipSessionCreationMap.get(ip);
+  if (!entry || now - entry.windowStart >= SESSION_CREATE_WINDOW_MS) {
+    ipSessionCreationMap.set(ip, { count: 1, windowStart: now });
+    return false;
+  }
+  entry.count++;
+  return entry.count > MAX_SESSIONS_PER_IP;
 }
 
 function isValidGameType(value: unknown): value is GameType {
@@ -663,9 +716,12 @@ const inactivityInterval = setInterval(() => {
 
 export { sanitizeStateForPlayer }; // Export for testing
 
-wss.on("connection", (ws) => {
-  console.log("Client connected");
+wss.on("connection", (ws, req) => {
+  const clientIp = (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || req.socket.remoteAddress || "unknown";
+  console.log(`Client connected from ${clientIp}`);
   wsAliveMap.set(ws, true);
+  // Store IP on the socket for later use
+  (ws as any)._clientIp = clientIp;
   let currentSessionId: string | null = null;
   let myPlayerId: string | null = null;
 
@@ -717,6 +773,13 @@ wss.on("connection", (ws) => {
         case "CREATE_SESSION": {
           if (!isValidGameType(data.gameType)) {
             sendError(ws, "Invalid game type.");
+            break;
+          }
+
+          // Per-IP session creation rate limiting
+          if (isSessionCreationRateLimited(clientIp)) {
+            sendError(ws, "Too many sessions created. Please wait before creating another.");
+            console.warn(`Rate limited session creation from IP: ${clientIp}`);
             break;
           }
 
@@ -808,13 +871,13 @@ wss.on("connection", (ws) => {
             sendError(ws, "Player id and name are required.");
             break;
           }
-          if (player.id.length < 1 || player.id.length > 64) {
-            sendError(ws, "Invalid player id.");
+          if (!isValidPlayerId(player.id)) {
+            sendError(ws, "Invalid player id. Use only letters, numbers, hyphens, and underscores (1-64 chars).");
             break;
           }
 
-          // ── Validate player name ──
-          const trimmedName = (player.name || "").trim();
+          // ── Validate and sanitize player name ──
+          const trimmedName = sanitizePlayerName(player.name || "");
           if (
             !trimmedName ||
             trimmedName.length < 1 ||
@@ -1019,7 +1082,11 @@ wss.on("connection", (ws) => {
             }
           }
 
-          dispatch({ ...data, actorId: myPlayerId }, true);
+          // Strip the `test` flag in production to prevent debug bypasses
+          const sanitizedData = IS_PRODUCTION
+            ? { ...data, test: undefined, actorId: myPlayerId }
+            : { ...data, actorId: myPlayerId };
+          dispatch(sanitizedData, true);
           break;
         }
 
@@ -1131,7 +1198,7 @@ wss.on("connection", (ws) => {
               "Seat reassignment is disabled because it can corrupt game state. Ask the player to reconnect with their original ID.",
             );
           } else {
-            sendError(ws, `Unsupported host action: ${action}`);
+            sendError(ws, "Unsupported host action.");
           }
           break;
         }
